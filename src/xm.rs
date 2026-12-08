@@ -197,6 +197,9 @@ pub fn exit_tree(code: i32) -> ! {
         let _ = std::process::Command::new("taskkill")
             .args(["/F", "/T", "/PID", &std::process::id().to_string()])
             .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
             .spawn();
         std::thread::sleep(std::time::Duration::from_secs(3));
     }
@@ -224,7 +227,8 @@ fn stdin_loop() {
         let stdin = std::io::stdin();
         for line in stdin.lock().lines() {
             let Ok(line) = line else { break };
-            let line = line.trim().to_owned();
+            // .NET writers put a UTF-8 BOM before the first line.
+            let line = line.trim().trim_start_matches('\u{feff}').trim().to_owned();
             if line.is_empty() {
                 continue;
             }
@@ -271,9 +275,12 @@ pub fn host_main(args: &[String]) {
         .and_then(|i| args.get(i + 1).cloned())
         .or_else(|| std::env::var("XM_RD_PW").ok())
         .unwrap_or_default();
+    #[cfg(windows)]
     let dir = config::xm_data_dir()
         .map(|d| d.to_string_lossy().to_string())
         .unwrap_or_default();
+    #[cfg(not(windows))]
+    let dir = String::new();
     emit(
         "started",
         json!({

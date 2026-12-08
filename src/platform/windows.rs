@@ -4211,6 +4211,9 @@ pub fn try_kill_broker() {
             WIN_TOPMOST_INJECTED_PROCESS_EXE
         ))
         .creation_flags(winapi::um::winbase::CREATE_NO_WINDOW)
+        // Xiaoman: keep taskkill's text out of the host's JSON event stdout.
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
         .spawn());
 }
 
