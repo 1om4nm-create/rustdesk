@@ -35,6 +35,9 @@ int? kWindowId;
 WindowType? kWindowType;
 late List<String> kBootArgs;
 
+/// Xiaoman Bento: started as a controller (`--xm-ctl --connect <id>`).
+bool get kXmCtl => kBootArgs.contains('--xm-ctl');
+
 Future<void> main(List<String> args) async {
   earlyAssert();
   WidgetsFlutterBinding.ensureInitialized();
@@ -113,7 +116,9 @@ Future<void> main(List<String> args) async {
     if (isMacOS) {
       disableWindowMovable(kWindowId);
     }
-    runMainApp(true);
+    // Xiaoman: a controller (`--xm-ctl`) only opens the remote window; it
+    // never hosts and never shows the main window.
+    runMainApp(!kXmCtl);
   }
 }
 
@@ -158,7 +163,7 @@ void runMainApp(bool startService) async {
     // Check the startup argument, if we successfully handle the argument, we keep the main window hidden.
     final handledByUniLinks = await initUniLinks();
     debugPrint("handled by uni links: $handledByUniLinks");
-    if (handledByUniLinks || handleUriLink(cmdArgs: kBootArgs)) {
+    if (handledByUniLinks || handleUriLink(cmdArgs: kBootArgs) || kXmCtl) {
       windowManager.hide();
     } else {
       windowManager.show();

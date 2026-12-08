@@ -1,0 +1,337 @@
+//! Xiaoman Bento remote-control build ("小慢远程").
+//!
+//! Everything that makes this fork different from upstream RustDesk lives here,
+//! so the other files only carry small hooks into this module.
+//!
+//! * The ID server, relay server and public key are fixed (see the constants).
+//! * Config and logs never go to %APPDATA%: `XM_RD_DIR`, or `xmdata` next to the
+//!   exe (see `hbb_common::config::xm_data_dir`).
+//! * `--xm-host`: run the host (被控端) in the background with no window. Only the
+//!   one-time password Bento gives (`--pw` or stdin `pw <secret>`) is accepted,
+//!   it is gone after one successful login, and there is no accept prompt.
+//! * `--xm-ctl --connect <ID> --password <pw>`: open only the remote-desktop
+//!   window, no main window; the process exits when that window closes.
+//! * Events are written to stdout, one JSON object per line (and appended to
+//!   the file in `XM_RD_EVENTS` if set).
+
+use hbb_common::{config, log, password_security};
+use serde_json::{json, Value};
+use std::io::{BufRead, Write};
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::Mutex;
+
+pub const APP_NAME: &str = "XiaomanRD";
+pub const DISPLAY_NAME: &str = "小慢远程";
+pub const RENDEZVOUS: &str = "43.165.188.188";
+pub const RELAY: &str = "43.165.188.188:21117";
+pub const PUB_KEY: &str = "Tt6dApYbxhogHtkRL0KZ68HXXUU+ud6Ywgdca2IQs7U=";
+
+const ROLE_NONE: u8 = 0;
+const ROLE_HOST: u8 = 1;
+const ROLE_CTL: u8 = 2;
+static ROLE: AtomicU8 = AtomicU8::new(ROLE_NONE);
+
+lazy_static::lazy_static! {
+    static ref OUT_LOCK: Mutex<()> = Mutex::new(());
+}
+
+pub fn is_host() -> bool {
+    ROLE.load(Ordering::SeqCst) == ROLE_HOST
+}
+
+pub fn is_ctl() -> bool {
+    ROLE.load(Ordering::SeqCst) == ROLE_CTL
+}
+
+fn role_name() -> &'static str {
+    match ROLE.load(Ordering::SeqCst) {
+        ROLE_HOST => "host",
+        ROLE_CTL => "ctl",
+        _ => "other",
+    }
+}
+
+/// Called at the very start of `core_main`, and again after `load_custom_client`
+/// so nothing can override the fixed settings. Idempotent.
+pub fn init() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--xm-host") {
+        ROLE.store(ROLE_HOST, Ordering::SeqCst);
+    } else if args.iter().any(|a| a == "--xm-ctl") {
+        ROLE.store(ROLE_CTL, Ordering::SeqCst);
+    }
+    // Long random passwords whenever RustDesk rotates the one-time password,
+    // so after use it can never be guessed.
+    password_security::XM_LONG_PASSWORD.store(true, Ordering::SeqCst);
+
+    *config::APP_NAME.write().unwrap() = APP_NAME.to_owned();
+    *config::EXE_RENDEZVOUS_SERVER.write().unwrap() = RENDEZVOUS.to_owned();
+    *config::PROD_RENDEZVOUS_SERVER.write().unwrap() = RENDEZVOUS.to_owned();
+
+    let mut o = config::OVERWRITE_SETTINGS.write().unwrap();
+    for (k, v) in [
+        ("custom-rendezvous-server", RENDEZVOUS),
+        ("relay-server", RELAY),
+        ("key", PUB_KEY),
+        ("verification-method", "use-temporary-password"),
+        ("approve-mode", "password"),
+        ("enable-lan-discovery", "N"),
+        ("direct-server", "N"),
+        ("allow-auto-update", "N"),
+        ("allow-remote-config-modification", "N"),
+        ("enable-tunnel", "N"),
+        ("enable-terminal", "N"),
+        ("enable-remote-restart", "N"),
+    ] {
+        o.insert(k.to_owned(), v.to_owned());
+    }
+    drop(o);
+
+    let mut l = config::OVERWRITE_LOCAL_SETTINGS.write().unwrap();
+    l.insert("enable-check-update".to_owned(), "N".to_owned());
+    drop(l);
+
+    let mut b = config::BUILTIN_SETTINGS.write().unwrap();
+    for k in [
+        "hide-server-settings",
+        "hide-network-settings",
+        "hide-proxy-settings",
+        "hide-websocket-settings",
+        "hide-security-settings",
+        "hide-tray",
+        "hide-help-cards",
+        "hide-powered-by-me",
+        "hide-stop-service",
+        "hide-account-password-login",
+        "disable-change-id",
+        "disable-change-permanent-password",
+        "disable-unlock-pin",
+        "hide-toolbar-switch-sides",
+        "hide-toolbar-terminal",
+        "hide-toolbar-tcp-tunneling",
+        "hide-terminal-menu",
+        "hide-tcp-tunneling-menu",
+    ] {
+        b.insert(k.to_owned(), "Y".to_owned());
+    }
+    b.insert("display-name".to_owned(), "".to_owned());
+}
+
+/// Write one event line to stdout (and `XM_RD_EVENTS` if set).
+pub fn emit(ev: &str, extra: Value) {
+    let mut obj = json!({
+        "ev": ev,
+        "role": role_name(),
+        "pid": std::process::id(),
+        "t": hbb_common::get_time(),
+    });
+    if let (Some(m), Value::Object(e)) = (obj.as_object_mut(), extra) {
+        for (k, v) in e {
+            m.insert(k, v);
+        }
+    }
+    let line = obj.to_string();
+    log::info!("xm event: {}", line);
+    let _g = OUT_LOCK.lock().unwrap();
+    let mut out = std::io::stdout();
+    let _ = writeln!(out, "{}", line);
+    let _ = out.flush();
+    if let Ok(p) = std::env::var("XM_RD_EVENTS") {
+        if !p.trim().is_empty() {
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(p.trim())
+            {
+                let _ = writeln!(f, "{}", line);
+            }
+        }
+    }
+}
+
+fn random_password() -> String {
+    config::Config::get_auto_password(32)
+}
+
+/// Set the one-time password the host accepts. Empty = lock (random, unknown).
+pub fn set_password(pw: &str) {
+    let pw = pw.trim();
+    if pw.is_empty() {
+        *password_security::TEMPORARY_PASSWORD.write().unwrap() = random_password();
+        emit("pw_cleared", json!({}));
+    } else {
+        *password_security::TEMPORARY_PASSWORD.write().unwrap() = pw.to_owned();
+        emit("pw_set", json!({}));
+    }
+}
+
+/// Host: a controller logged in (password is already rotated by the caller).
+pub fn on_host_login(peer_id: &str, peer_name: &str, conn_id: i32, kind: &str) {
+    emit(
+        "connected",
+        json!({ "peer_id": peer_id, "peer_name": peer_name, "conn": conn_id, "kind": kind }),
+    );
+    emit("pw_used", json!({}));
+}
+
+/// Host: a controller connection ended.
+pub fn on_host_close(peer_id: &str, conn_id: i32, reason: &str, was_authorized: bool) {
+    if was_authorized {
+        emit(
+            "disconnected",
+            json!({ "peer_id": peer_id, "conn": conn_id, "reason": reason }),
+        );
+    }
+}
+
+/// Host: a login attempt with a wrong password.
+pub fn on_host_bad_password(peer_id: &str) {
+    emit("bad_password", json!({ "peer_id": peer_id }));
+}
+
+/// Kill this process together with its children (the hidden `--cm` helper).
+pub fn exit_tree(code: i32) -> ! {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let _ = std::process::Command::new("taskkill")
+            .args(["/F", "/T", "/PID", &std::process::id().to_string()])
+            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+            .spawn();
+        std::thread::sleep(std::time::Duration::from_secs(3));
+    }
+    std::process::exit(code);
+}
+
+#[cfg(windows)]
+fn stdin_attached() -> bool {
+    use std::os::windows::io::AsRawHandle;
+    let h = std::io::stdin().as_raw_handle();
+    !h.is_null() && h as isize != -1
+}
+
+#[cfg(not(windows))]
+fn stdin_attached() -> bool {
+    true
+}
+
+fn stdin_loop() {
+    if !stdin_attached() {
+        log::info!("xm: no stdin, not watching it");
+        return;
+    }
+    std::thread::spawn(|| {
+        let stdin = std::io::stdin();
+        for line in stdin.lock().lines() {
+            let Ok(line) = line else { break };
+            let line = line.trim().to_owned();
+            if line.is_empty() {
+                continue;
+            }
+            let (cmd, rest) = match line.split_once(' ') {
+                Some((c, r)) => (c.to_owned(), r.trim().to_owned()),
+                None => (line.clone(), String::new()),
+            };
+            match cmd.as_str() {
+                "pw" => set_password(&rest),
+                "lock" => set_password(""),
+                "status" => emit_status(),
+                "quit" | "exit" => {
+                    emit("exit", json!({ "reason": "quit" }));
+                    exit_tree(0);
+                }
+                _ => emit("error", json!({ "error": "unknown_command", "cmd": cmd })),
+            }
+        }
+        // Bento closed our stdin (or died): stop hosting.
+        emit("exit", json!({ "reason": "stdin_closed" }));
+        exit_tree(0);
+    });
+}
+
+fn emit_status() {
+    emit(
+        "status",
+        json!({
+            "id": config::Config::get_id(),
+            "online": config::Config::get_key_confirmed(),
+            "server": RENDEZVOUS,
+        }),
+    );
+}
+
+/// `--xm-host [--pw <secret>]`: background host, never returns.
+pub fn host_main(args: &[String]) {
+    ROLE.store(ROLE_HOST, Ordering::SeqCst);
+    // Start locked; Bento gives the real one-time password.
+    *password_security::TEMPORARY_PASSWORD.write().unwrap() = random_password();
+    let pw = args
+        .iter()
+        .position(|a| a == "--pw")
+        .and_then(|i| args.get(i + 1).cloned())
+        .or_else(|| std::env::var("XM_RD_PW").ok())
+        .unwrap_or_default();
+    let dir = config::xm_data_dir()
+        .map(|d| d.to_string_lossy().to_string())
+        .unwrap_or_default();
+    emit(
+        "started",
+        json!({
+            "id": config::Config::get_id(),
+            "version": crate::VERSION,
+            "dir": dir,
+            "server": RENDEZVOUS,
+        }),
+    );
+    if !pw.trim().is_empty() {
+        set_password(&pw);
+    }
+    stdin_loop();
+    // Watch ID / online state and report changes.
+    std::thread::spawn(|| {
+        let mut last_id = String::new();
+        let mut last_online: Option<bool> = None;
+        loop {
+            let id = config::Config::get_id();
+            if !id.is_empty() && id != last_id {
+                last_id = id.clone();
+                emit("id", json!({ "id": id }));
+            }
+            let online = config::Config::get_key_confirmed();
+            if last_online != Some(online) {
+                last_online = Some(online);
+                emit(
+                    if online { "online" } else { "offline" },
+                    json!({ "id": last_id }),
+                );
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+    });
+    crate::start_server(true, false);
+    // start_server only returns when hosting could not start (e.g. another
+    // `--xm-host` already owns the IPC pipe).
+    emit("error", json!({ "error": "host_start_failed" }));
+    emit("exit", json!({ "reason": "host_start_failed" }));
+    exit_tree(2);
+}
+
+/// Controller: remote session state worth telling Bento about.
+pub fn on_ctl_event(ev: &str, extra: Value) {
+    if is_ctl() {
+        emit(ev, extra);
+    }
+}
+
+/// Controller: the remote window was closed, so the whole process goes.
+pub fn on_ctl_session_closed() {
+    if !is_ctl() {
+        return;
+    }
+    emit("closed", json!({}));
+    std::thread::spawn(|| {
+        std::thread::sleep(std::time::Duration::from_millis(800));
+        emit("exit", json!({ "reason": "window_closed" }));
+        exit_tree(0);
+    });
+}

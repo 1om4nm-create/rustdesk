@@ -1021,7 +1021,15 @@ async fn handle(data: Data, stream: &mut Connection) {
                         None
                     };
                 } else if name == "hide_cm" {
-                    value = if crate::hbbs_http::sync::is_pro() || crate::common::is_custom_client()
+                    // Xiaoman: the host's connection-manager window stays hidden;
+                    // Bento shows its own "being controlled" UI.
+                    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                    let xm_host = crate::xm::is_host();
+                    #[cfg(any(target_os = "android", target_os = "ios"))]
+                    let xm_host = false;
+                    value = if xm_host {
+                        Some("true".to_owned())
+                    } else if crate::hbbs_http::sync::is_pro() || crate::common::is_custom_client()
                     {
                         Some(hbb_common::password_security::hide_cm().to_string())
                     } else {

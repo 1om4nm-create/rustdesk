@@ -53,11 +53,15 @@ pub fn core_main() -> Option<CoreMainAction> {
         crate::platform::linux::dispatch_wayland_display_probe();
         crate::load_custom_client();
     }
+    // Xiaoman: fixed app name / servers before anything reads the config.
+    crate::xm::init();
     if !crate::common::global_init() {
         return None;
     }
     #[cfg(not(all(target_os = "linux", feature = "drm")))]
     crate::load_custom_client();
+    // Again, so a custom client config can never override the fixed settings.
+    crate::xm::init();
     #[cfg(windows)]
     if !crate::platform::windows::bootstrap() {
         // return None to terminate the process
@@ -104,6 +108,17 @@ pub fn core_main() -> Option<CoreMainAction> {
             }
         }
         i += 1;
+    }
+    // Xiaoman: background host for Bento (no window, never returns).
+    if args.first().map(|a| a.as_str()) == Some("--xm-host") {
+        hbb_common::init_log(false, "xm-host");
+        crate::xm::host_main(&args);
+        return None;
+    }
+    // Xiaoman: no RustDesk main window (ID / password / recent sessions).
+    // This build is only started by Bento, always with arguments.
+    if args.is_empty() && !_is_elevate && !_is_run_as_system {
+        return None;
     }
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     if args.is_empty() {
@@ -832,6 +847,11 @@ fn core_main_invoke_new_connection(mut args: std::env::Args) -> Option<Vec<Strin
 
     #[cfg(windows)]
     {
+        // Xiaoman: every controller is its own process, so Bento can watch
+        // and kill each one.
+        if crate::xm::is_ctl() {
+            return Some(Vec::new());
+        }
         use winapi::um::winuser::WM_USER;
         let res = crate::platform::send_message_to_hnwd(
             &crate::platform::FLUTTER_RUNNER_WIN32_WINDOW_CLASS,

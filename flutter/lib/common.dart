@@ -3072,7 +3072,8 @@ String getWindowName({WindowType? overrideType}) {
     case WindowType.PortForward:
       return "Port Forward - $name";
     case WindowType.RemoteDesktop:
-      return "Remote Desktop - $name";
+      // Xiaoman Bento build
+      return name == 'XiaomanRD' ? '小慢远程' : "Remote Desktop - $name";
     default:
       break;
   }

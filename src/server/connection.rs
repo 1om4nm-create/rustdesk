@@ -2033,6 +2033,17 @@ impl Connection<'_> {
             .get(&self.session_key())
             .map(|s| s.last_recv_time.clone());
         self.normalize_conn_audit_auth_fields();
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        if crate::xm::is_host() {
+            let kind = match conn_type {
+                1 => "file",
+                2 => "port_forward",
+                3 => "camera",
+                4 => "terminal",
+                _ => "remote",
+            };
+            crate::xm::on_host_login(&self.lr.my_id, &self.lr.my_name, self.inner.id(), kind);
+        }
         let mut audit = json!({"peer": ((&self.lr.my_id, &self.lr.my_name)), "type": conn_type});
         if self.conn_audit_primary_auth != ConnAuditPrimaryAuth::None {
             audit["primary_auth"] = json!(self.conn_audit_primary_auth.as_i64());
@@ -3225,6 +3236,10 @@ impl Connection<'_> {
                 if !self.validate_password(allow_logon_screen_password) {
                     self.update_failure_with_scope(failure, false, 0, FailureScope::Default);
                     self.check_update_temporary_password(false);
+                    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                    if crate::xm::is_host() {
+                        crate::xm::on_host_bad_password(&self.lr.my_id);
+                    }
                     self.send_login_error(crate::client::LOGIN_MSG_PASSWORD_WRONG)
                         .await;
                     self.try_start_cm(lr.my_id, lr.my_name, false);
@@ -5559,6 +5574,10 @@ impl Connection<'_> {
         // But it's not necessary now and we have to consider two audio services(client, server).
         crate::audio_service::set_voice_call_input_device(None, true);
         log::info!("#{} Connection closed: {}", self.inner.id(), reason);
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        if crate::xm::is_host() {
+            crate::xm::on_host_close(&self.lr.my_id, self.inner.id(), reason, self.authorized);
+        }
         if lock
             && self.lock_after_session_end
             && self.keyboard

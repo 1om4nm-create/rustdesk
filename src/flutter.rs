@@ -909,6 +909,11 @@ impl InvokeUiSession for FlutterHandler {
         }
         let features = serde_json::ser::to_string(&features).unwrap_or("".to_owned());
         let resolutions = serialize_resolutions(&pi.resolutions.resolutions);
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        crate::xm::on_ctl_event(
+            "connected",
+            json!({ "hostname": pi.hostname, "platform": pi.platform, "username": pi.username }),
+        );
         *self.peer_info.write().unwrap() = pi.clone();
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         let is_support_multi_ui_session = crate::common::is_support_multi_ui_session(&pi.version);
@@ -993,6 +998,11 @@ impl InvokeUiSession for FlutterHandler {
     fn on_connected(&self, _conn_type: ConnType) {}
 
     fn msgbox(&self, msgtype: &str, title: &str, text: &str, link: &str, retry: bool) {
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        crate::xm::on_ctl_event(
+            "msgbox",
+            json!({ "type": msgtype, "title": title, "text": text, "retry": retry }),
+        );
         if msgtype == "custom-error-trusted-device" {
             const ERROR_DURATION_MS: u32 = 10_000;
             self.push_event(
