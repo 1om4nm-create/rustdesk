@@ -420,8 +420,109 @@ pub fn set_password(pw: &str) {
     }
 }
 
+/// Windows: the rectangle the cursor is confined to (ClipCursor by some app,
+/// e.g. a game), or None when it can move over the whole virtual screen.
+#[cfg(windows)]
+fn cursor_clip() -> Option<[i32; 4]> {
+    use winapi::shared::windef::RECT;
+    use winapi::um::winuser::{
+        GetClipCursor, GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+        SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    };
+    unsafe {
+        let mut r: RECT = std::mem::zeroed();
+        if GetClipCursor(&mut r) == 0 {
+            return None;
+        }
+        let (x, y) = (
+            GetSystemMetrics(SM_XVIRTUALSCREEN),
+            GetSystemMetrics(SM_YVIRTUALSCREEN),
+        );
+        let (w, h) = (
+            GetSystemMetrics(SM_CXVIRTUALSCREEN),
+            GetSystemMetrics(SM_CYVIRTUALSCREEN),
+        );
+        if r.left <= x && r.top <= y && r.right >= x + w && r.bottom >= y + h {
+            None
+        } else {
+            Some([r.left, r.top, r.right, r.bottom])
+        }
+    }
+}
+
+static LAST_MOVE_CHECK: AtomicI64 = AtomicI64::new(0);
+
+/// Host: at most once a second, 50 ms after an absolute move, see whether the
+/// cursor really went where the controller asked. If not, report it (with the
+/// cursor clip rectangle and the foreground program).
+#[cfg(windows)]
+fn check_move(x: i32, y: i32) {
+    let now = hbb_common::get_time();
+    if now - LAST_MOVE_CHECK.load(Ordering::Relaxed) < 1000 {
+        return;
+    }
+    LAST_MOVE_CHECK.store(now, Ordering::Relaxed);
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        use winapi::shared::windef::POINT;
+        use winapi::um::winuser::{GetCursorPos, GetForegroundWindow};
+        let mut pt = POINT { x: 0, y: 0 };
+        if unsafe { GetCursorPos(&mut pt) } == 0 {
+            return;
+        }
+        if (pt.x - x).abs() <= 2 && (pt.y - y).abs() <= 2 {
+            return;
+        }
+        let fg = unsafe { window_info(GetForegroundWindow()) };
+        emit(
+            "cursor_off",
+            json!({
+                "sent_pos": [x, y], "cursor": [pt.x, pt.y], "clip": cursor_clip(),
+                "foreground": fg,
+            }),
+        );
+    });
+}
+
+/// Host: while someone is connected, report when the cursor gets confined
+/// to part of the screen (and by which foreground program), since then the
+/// controller cannot reach the rest of the screen.
+fn start_clip_watch() {
+    #[cfg(windows)]
+    {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            std::thread::spawn(|| {
+                let mut last: Option<[i32; 4]> = None;
+                loop {
+                    std::thread::sleep(std::time::Duration::from_secs(1));
+                    let c = cursor_clip();
+                    if c != last {
+                        last = c;
+                        let fg = unsafe {
+                            window_info(winapi::um::winuser::GetForegroundWindow())
+                        };
+                        emit(
+                            "cursor_clip",
+                            json!({
+                                "clip": c,
+                                "screen": [
+                                    unsafe { winapi::um::winuser::GetSystemMetrics(78) },
+                                    unsafe { winapi::um::winuser::GetSystemMetrics(79) }
+                                ],
+                                "foreground": fg,
+                            }),
+                        );
+                    }
+                }
+            });
+        });
+    }
+}
+
 /// Host: a controller logged in (password is already rotated by the caller).
 pub fn on_host_login(peer_id: &str, peer_name: &str, conn_id: i32, kind: &str) {
+    start_clip_watch();
     emit(
         "connected",
         json!({ "peer_id": peer_id, "peer_name": peer_name, "conn": conn_id, "kind": kind }),
@@ -700,6 +801,10 @@ pub fn on_host_mouse(mask: i32, x: i32, y: i32, allowed: bool) {
     if !allowed {
         IN_BLOCKED.fetch_add(1, Ordering::Relaxed);
     }
+    #[cfg(windows)]
+    if mask & 0x7 == 0 && allowed {
+        check_move(x, y);
+    }
     if mask & 0x7 != 1 {
         return;
     }
@@ -757,7 +862,7 @@ pub fn on_host_mouse(mask: i32, x: i32, y: i32, allowed: bool) {
                 json!({
                     "button": button, "allowed": allowed, "self_elevated": me_elevated,
                     "uac": uac, "foreground": fg, "under_cursor": under,
-                    "cursor": cursor, "sent_pos": [x, y],
+                    "cursor": cursor, "sent_pos": [x, y], "clip": cursor_clip(),
                     "pressed_after_40ms": pressed,
                 }),
             );
