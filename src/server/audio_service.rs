@@ -662,6 +662,8 @@ fn send_f32(data: &[f32], encoder: &mut AudioEncoder, sp: &GenericService) {
     if !encoder.should_encode(data) {
         return;
     }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    crate::xm::note_audio(data);
     #[cfg(target_os = "android")]
     {
         // the permitted opus data size are 120, 240, 480, 960, 1920, and 2880

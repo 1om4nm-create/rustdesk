@@ -695,6 +695,55 @@ static IN_WHEEL: AtomicU32 = AtomicU32::new(0);
 static IN_OTHER: AtomicU32 = AtomicU32::new(0);
 static IN_BLOCKED: AtomicU32 = AtomicU32::new(0);
 static IN_KEY: AtomicU32 = AtomicU32::new(0);
+static AU_RX: AtomicU32 = AtomicU32::new(0);
+static AU_FRAMES: AtomicU32 = AtomicU32::new(0);
+static AU_SILENT: AtomicU32 = AtomicU32::new(0);
+static AU_PEAK: AtomicU32 = AtomicU32::new(0);
+
+lazy_static::lazy_static! {
+    static ref AU_OUT: Mutex<String> = Mutex::new(String::new());
+}
+
+/// Controller: an audio frame arrived from the host.
+pub fn note_audio_rx() {
+    if is_ctl() {
+        start_stats();
+        AU_RX.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Host: audio samples being sent. Controller: samples decoded for playback.
+pub fn note_audio(samples: &[f32]) {
+    if !is_host() && !is_ctl() {
+        return;
+    }
+    start_stats();
+    AU_FRAMES.fetch_add(1, Ordering::Relaxed);
+    let peak = samples.iter().fold(0f32, |m, v| m.max(v.abs()));
+    if peak < 0.0005 {
+        AU_SILENT.fetch_add(1, Ordering::Relaxed);
+    }
+    // keep the max (positive floats order like their bit patterns)
+    AU_PEAK.fetch_max(peak.to_bits(), Ordering::Relaxed);
+}
+
+/// Controller: remote sound now plays on this device.
+pub fn set_audio_out(name: &str) {
+    *AU_OUT.lock().unwrap() = name.to_owned();
+    on_ctl_event(
+        "audio_out",
+        json!({ "device": name, "asked": audio_out_wanted() }),
+    );
+}
+
+/// Controller: playback device asked for by Bento (`XM_RD_AUDIO_OUT`, part
+/// of the device name), if any.
+pub fn audio_out_wanted() -> Option<String> {
+    std::env::var("XM_RD_AUDIO_OUT")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
 static LAST_CLICK_REPORT: AtomicI64 = AtomicI64::new(0);
 static STATS_ONCE: std::sync::Once = std::sync::Once::new();
 
@@ -702,6 +751,7 @@ fn start_stats() {
     STATS_ONCE.call_once(|| {
         std::thread::spawn(|| {
             let mut last = [0u32; 7];
+            let mut last_au = [0u32; 3];
             loop {
                 std::thread::sleep(std::time::Duration::from_secs(10));
                 let now = [
@@ -713,6 +763,25 @@ fn start_stats() {
                     IN_BLOCKED.load(Ordering::Relaxed),
                     IN_KEY.load(Ordering::Relaxed),
                 ];
+                let au = [
+                    AU_RX.load(Ordering::Relaxed),
+                    AU_FRAMES.load(Ordering::Relaxed),
+                    AU_SILENT.load(Ordering::Relaxed),
+                ];
+                if au != last_au {
+                    let peak = f32::from_bits(AU_PEAK.swap(0, Ordering::Relaxed));
+                    emit(
+                        "audio_stats",
+                        json!({
+                            // ctl: rx = frames received, frames = decoded & sent to the
+                            // speaker; host: frames = encoded and sent
+                            "rx": au[0], "frames": au[1], "silent": au[2],
+                            "peak_10s": (peak * 1000.0).round() / 1000.0,
+                            "out": AU_OUT.lock().unwrap().clone(),
+                        }),
+                    );
+                    last_au = au;
+                }
                 if now != last {
                     last = now;
                     emit(

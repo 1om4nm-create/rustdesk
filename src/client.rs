@@ -2377,13 +2377,32 @@ impl AudioHandler {
     /// Start the audio playback.
     #[cfg(not(target_os = "linux"))]
     fn start_audio(&mut self, format0: AudioFormat) -> ResultType<()> {
-        let device = AUDIO_HOST
-            .default_output_device()
-            .with_context(|| "Failed to get default output device")?;
+        // Xiaoman: XM_RD_AUDIO_OUT = (part of) a playback device name to use
+        // instead of the Windows default one.
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        let picked = crate::xm::audio_out_wanted().and_then(|want| {
+            AUDIO_HOST.output_devices().ok().and_then(|mut it| {
+                it.find(|d| {
+                    d.name()
+                        .map(|n| n.to_lowercase().contains(&want.to_lowercase()))
+                        .unwrap_or(false)
+                })
+            })
+        });
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        let picked: Option<cpal::Device> = None;
+        let device = match picked {
+            Some(d) => d,
+            None => AUDIO_HOST
+                .default_output_device()
+                .with_context(|| "Failed to get default output device")?,
+        };
         log::info!(
             "Using default output device: \"{}\"",
             device.name().unwrap_or("".to_owned())
         );
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        crate::xm::set_audio_out(&device.name().unwrap_or_default());
         let config = device.default_output_config().map_err(|e| anyhow!(e))?;
         let sample_format = config.sample_format();
         log::info!("Default output format: {:?}", config);
@@ -2502,6 +2521,8 @@ impl AudioHandler {
     /// Handle audio frame and play it.
     #[inline]
     pub fn handle_frame(&mut self, frame: AudioFrame) {
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        crate::xm::note_audio_rx();
         #[cfg(not(target_os = "linux"))]
         self.playback_status.report_errors();
         #[cfg(not(target_os = "linux"))]
@@ -2528,6 +2549,8 @@ impl AudioHandler {
             };
             let channels = self.channels;
             let n = decoded_frames * channels as usize;
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            crate::xm::note_audio(&buffer[..n.min(buffer.len())]);
             #[cfg(not(target_os = "linux"))]
             {
                 let config = DecodedAudioConfig {
