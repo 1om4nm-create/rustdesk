@@ -3369,7 +3369,7 @@ impl Connection<'_> {
                         log::debug!("call_main_service_pointer_input fail:{}", e);
                     }
                     #[cfg(not(any(target_os = "android", target_os = "ios")))]
-                    crate::xm::on_host_mouse(me.mask, self.peer_keyboard_enabled());
+                    crate::xm::on_host_mouse(me.mask, me.x, me.y, self.peer_keyboard_enabled());
                     #[cfg(not(any(target_os = "android", target_os = "ios")))]
                     if self.peer_keyboard_enabled() {
                         if is_left_up(&me) {
@@ -3510,6 +3510,7 @@ impl Connection<'_> {
                     if self.is_authed_view_camera_conn() {
                         return true;
                     }
+                    crate::xm::on_host_key(self.peer_keyboard_enabled());
                     if self.peer_keyboard_enabled() {
                         // https://github.com/rustdesk/rustdesk/issues/8633
                         MOUSE_MOVE_TIME.store(get_time(), Ordering::SeqCst);

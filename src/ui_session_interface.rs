@@ -778,6 +778,8 @@ impl<T: InvokeUiSession> Session<T> {
         self.swap_modifier_key(&mut msg);
         let mut msg_out = Message::new();
         msg_out.set_key_event(msg);
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        crate::xm::note_ctl_key();
         self.send(Data::Message(msg_out));
     }
 

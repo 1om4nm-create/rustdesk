@@ -350,13 +350,14 @@ static IN_UP: AtomicU32 = AtomicU32::new(0);
 static IN_WHEEL: AtomicU32 = AtomicU32::new(0);
 static IN_OTHER: AtomicU32 = AtomicU32::new(0);
 static IN_BLOCKED: AtomicU32 = AtomicU32::new(0);
+static IN_KEY: AtomicU32 = AtomicU32::new(0);
 static LAST_CLICK_REPORT: AtomicI64 = AtomicI64::new(0);
 static STATS_ONCE: std::sync::Once = std::sync::Once::new();
 
 fn start_stats() {
     STATS_ONCE.call_once(|| {
         std::thread::spawn(|| {
-            let mut last = [0u32; 6];
+            let mut last = [0u32; 7];
             loop {
                 std::thread::sleep(std::time::Duration::from_secs(10));
                 let now = [
@@ -366,6 +367,7 @@ fn start_stats() {
                     IN_WHEEL.load(Ordering::Relaxed),
                     IN_OTHER.load(Ordering::Relaxed),
                     IN_BLOCKED.load(Ordering::Relaxed),
+                    IN_KEY.load(Ordering::Relaxed),
                 ];
                 if now != last {
                     last = now;
@@ -374,6 +376,7 @@ fn start_stats() {
                         json!({
                             "move": now[0], "down": now[1], "up": now[2],
                             "wheel": now[3], "other": now[4], "blocked": now[5],
+                            "key": now[6],
                         }),
                     );
                 }
@@ -392,6 +395,26 @@ fn count_mouse(mask: i32) {
         _ => &IN_OTHER,
     };
     c.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Host: a keyboard event arrived (`allowed` false = dropped, no permission).
+pub fn on_host_key(allowed: bool) {
+    if !is_host() {
+        return;
+    }
+    start_stats();
+    IN_KEY.fetch_add(1, Ordering::Relaxed);
+    if !allowed {
+        IN_BLOCKED.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Controller: a keyboard event is being sent to the host.
+pub fn note_ctl_key() {
+    if is_ctl() {
+        start_stats();
+        IN_KEY.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 /// Controller: a mouse event is being sent to the host.
@@ -426,7 +449,7 @@ fn window_info(hwnd: winapi::shared::windef::HWND) -> Value {
 
 /// Host: a mouse event arrived from the controller. `allowed` = the
 /// connection may control input (false = it is dropped before injection).
-pub fn on_host_mouse(mask: i32, allowed: bool) {
+pub fn on_host_mouse(mask: i32, x: i32, y: i32, allowed: bool) {
     if !is_host() {
         return;
     }
@@ -454,28 +477,66 @@ pub fn on_host_mouse(mask: i32, allowed: bool) {
     {
         use winapi::shared::windef::POINT;
         use winapi::um::winuser::{GetCursorPos, GetForegroundWindow, WindowFromPoint};
-        let (fg, under) = unsafe {
+        let (fg, under, cursor) = unsafe {
             let fg = window_info(GetForegroundWindow());
             let mut pt = POINT { x: 0, y: 0 };
-            let under = if GetCursorPos(&mut pt) != 0 {
-                window_info(WindowFromPoint(pt))
+            let (under, cursor) = if GetCursorPos(&mut pt) != 0 {
+                (window_info(WindowFromPoint(pt)), json!([pt.x, pt.y]))
             } else {
-                Value::Null
+                (Value::Null, Value::Null)
             };
-            (fg, under)
+            (fg, under, cursor)
         };
         let me_elevated = crate::platform::windows::is_elevated(None).ok();
         let uac = crate::platform::windows::is_process_consent_running().ok();
-        emit(
-            "click",
-            json!({
-                "button": button, "allowed": allowed, "self_elevated": me_elevated,
-                "uac": uac, "foreground": fg, "under_cursor": under,
-            }),
-        );
+        let left = button == "left" && allowed;
+        // The press is injected right after this hook returns. Look 40 ms later
+        // whether Windows really sees the button down: if not, something below
+        // us (a low-level hook, anti-cheat, UIPI) threw the injected input away.
+        std::thread::spawn(move || {
+            let mut pressed: Option<bool> = None;
+            if left {
+                std::thread::sleep(std::time::Duration::from_millis(40));
+                use winapi::um::winuser::{
+                    GetAsyncKeyState, GetSystemMetrics, SM_SWAPBUTTON, VK_LBUTTON, VK_RBUTTON,
+                };
+                unsafe {
+                    let vk = if GetSystemMetrics(SM_SWAPBUTTON) != 0 {
+                        VK_RBUTTON
+                    } else {
+                        VK_LBUTTON
+                    };
+                    pressed = Some((GetAsyncKeyState(vk) as u16 & 0x8000) != 0);
+                }
+            }
+            emit(
+                "click",
+                json!({
+                    "button": button, "allowed": allowed, "self_elevated": me_elevated,
+                    "uac": uac, "foreground": fg, "under_cursor": under,
+                    "cursor": cursor, "sent_pos": [x, y],
+                    "pressed_after_40ms": pressed,
+                }),
+            );
+        });
     }
     #[cfg(not(windows))]
     emit("click", json!({ "button": button, "allowed": allowed }));
+}
+
+static LAST_INJECT_ERR: AtomicI64 = AtomicI64::new(0);
+
+/// Host: Windows refused an injected input (SendInput returned 0).
+pub fn on_inject_error(what: &str, err: &str) {
+    if !is_host() {
+        return;
+    }
+    let now = hbb_common::get_time();
+    if now - LAST_INJECT_ERR.load(Ordering::Relaxed) < 2000 {
+        return;
+    }
+    LAST_INJECT_ERR.store(now, Ordering::Relaxed);
+    emit("inject_error", json!({ "what": what, "error": err }));
 }
 
 /// Controller: before the session starts, make every connection open the

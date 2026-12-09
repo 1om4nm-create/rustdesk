@@ -1378,7 +1378,11 @@ pub fn handle_mouse_simulation_(evt: &MouseEvent, conn: i32) {
         }
         MOUSE_TYPE_DOWN => match buttons {
             MOUSE_BUTTON_LEFT => {
-                allow_err!(en.mouse_down(MouseButton::Left));
+                if let Err(e) = en.mouse_down(MouseButton::Left) {
+                    log::error!("mouse_down(Left) failed: {:?}", e);
+                    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                    crate::xm::on_inject_error("mouse_down_left", &format!("{:?}", e));
+                }
             }
             MOUSE_BUTTON_RIGHT => {
                 allow_err!(en.mouse_down(MouseButton::Right));
