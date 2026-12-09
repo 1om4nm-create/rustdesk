@@ -225,6 +225,24 @@ mod embed {
             if st.owner != 0 {
                 SetWindowLongPtrW(h, GWLP_HWNDPARENT, st.owner);
             }
+            if st.shown && st.owner != 0 {
+                // Keep it right above its owner (re-owning after creation does
+                // not reorder it by itself), without jumping over other apps.
+                let o = st.owner as HWND;
+                let above = GetWindow(o, GW_HWNDPREV);
+                if above != h {
+                    let after = if above.is_null() { HWND_TOP } else { above };
+                    SetWindowPos(
+                        h,
+                        after,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+                    );
+                }
+            }
             if st.shown {
                 if IsZoomed(h) != 0 || IsIconic(h) != 0 {
                     ShowWindow(h, SW_RESTORE);
