@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:async';
+import 'dart:io' show Platform;
 import 'dart:ui' as ui;
 
 import 'package:desktop_multi_window/desktop_multi_window.dart';
@@ -114,6 +115,15 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
   @override
   void initState() {
     super.initState();
+
+    // Xiaoman Bento: the window sits on top of a Bento pane, which places and
+    // sizes it. No tab bar / borders, and never restore a saved position.
+    if (Platform.environment['XM_RD_EMBED'] == '1') {
+      Future.delayed(Duration.zero, () {
+        stateGlobal.setFullscreen(true, procWnd: false);
+      });
+      return;
+    }
 
     if (!_isScreenRectSet) {
       Future.delayed(Duration.zero, () {

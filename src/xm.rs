@@ -125,7 +125,232 @@ pub fn init() {
 
     if is_ctl() {
         static RESET: std::sync::Once = std::sync::Once::new();
-        RESET.call_once(reset_ctl_peer);
+        RESET.call_once(|| {
+            reset_ctl_peer();
+            #[cfg(windows)]
+            embed::start();
+        });
+    }
+}
+
+/// `XM_RD_EMBED=1`: the controller window is laid on top of a Bento pane.
+pub fn is_embed() -> bool {
+    std::env::var("XM_RD_EMBED").map(|v| v == "1").unwrap_or(false)
+}
+
+/// Controller window control over stdin (for Bento):
+///   owner <hwnd>       keep the window above this window (Bento's), no taskbar button
+///   rect <x> <y> <w> <h>  place it, physical screen pixels
+///   show / hide / focus
+///   quit               close the session and exit
+/// The window is found by itself; `{"ev":"window","hwnd":..}` is emitted once
+/// it exists. In embed mode it stays hidden until the first `show`.
+#[cfg(windows)]
+mod embed {
+    use super::{emit, exit_tree, is_embed};
+    use serde_json::json;
+    use hbb_common::log;
+    use std::io::BufRead;
+    use std::sync::Mutex;
+    use winapi::shared::minwindef::{BOOL, LPARAM, TRUE};
+    use winapi::shared::windef::{HWND, RECT};
+    use winapi::um::winuser::*;
+
+    #[derive(Default)]
+    struct St {
+        hwnd: isize,
+        owner: isize,
+        rect: Option<(i32, i32, i32, i32)>,
+        shown: bool,
+        styled: bool,
+    }
+
+    lazy_static::lazy_static! {
+        static ref ST: Mutex<St> = Mutex::new(St::default());
+    }
+
+    unsafe extern "system" fn enum_cb(h: HWND, lp: LPARAM) -> BOOL {
+        let best = &mut *(lp as *mut (isize, i64, bool));
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(h, &mut pid);
+        if pid != std::process::id() || IsWindowVisible(h) == 0 {
+            return TRUE;
+        }
+        // Only the remote-desktop window (its title is "<peer> - 小慢远程"),
+        // never the hidden main window that may flash up at start.
+        let mut buf = [0u16; 512];
+        let n = GetWindowTextW(h, buf.as_mut_ptr(), buf.len() as i32);
+        let title = String::from_utf16_lossy(&buf[..n.max(0) as usize]);
+        if best.2 && !title.contains(super::DISPLAY_NAME) {
+            return TRUE;
+        }
+        let mut r: RECT = std::mem::zeroed();
+        GetWindowRect(h, &mut r);
+        let area = ((r.right - r.left) as i64) * ((r.bottom - r.top) as i64);
+        if area > 200 * 150 && area > best.1 {
+            best.0 = h as isize;
+            best.1 = area;
+        }
+        TRUE
+    }
+
+    /// `strict`: only a window titled like the remote window.
+    fn find(strict: bool) -> isize {
+        let mut best: (isize, i64, bool) = (0, 0, strict);
+        unsafe {
+            EnumWindows(Some(enum_cb), &mut best as *mut _ as LPARAM);
+        }
+        best.0
+    }
+
+    /// Apply everything we know to the window. Call with the lock held.
+    fn apply(st: &mut St) {
+        if st.hwnd == 0 {
+            return;
+        }
+        let h = st.hwnd as HWND;
+        unsafe {
+            if IsWindow(h) == 0 {
+                st.hwnd = 0;
+                st.styled = false;
+                return;
+            }
+            if is_embed() && !st.styled {
+                ShowWindow(h, SW_HIDE);
+                let ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
+                let ex = (ex & !(WS_EX_APPWINDOW as isize)) | WS_EX_TOOLWINDOW as isize;
+                SetWindowLongPtrW(h, GWL_EXSTYLE, ex);
+                st.styled = true;
+            }
+            if st.owner != 0 {
+                SetWindowLongPtrW(h, GWLP_HWNDPARENT, st.owner);
+            }
+            if st.shown {
+                if IsZoomed(h) != 0 || IsIconic(h) != 0 {
+                    ShowWindow(h, SW_RESTORE);
+                } else if IsWindowVisible(h) == 0 {
+                    ShowWindow(h, SW_SHOWNOACTIVATE);
+                }
+            } else if is_embed() {
+                ShowWindow(h, SW_HIDE);
+            }
+            if let Some((x, y, w, hh)) = st.rect {
+                SetWindowPos(
+                    h,
+                    std::ptr::null_mut(),
+                    x,
+                    y,
+                    w.max(1),
+                    hh.max(1),
+                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+                );
+            }
+        }
+    }
+
+    pub fn start() {
+        // Find the remote window (polling: Flutter creates it a little later,
+        // and it is recreated if the session window is rebuilt).
+        let t0 = std::time::Instant::now();
+        std::thread::spawn(move || loop {
+            {
+                let mut st = ST.lock().unwrap();
+                let alive = st.hwnd != 0 && unsafe { IsWindow(st.hwnd as HWND) } != 0;
+                if alive && is_embed() {
+                    // Flutter may show / move / maximize the window by itself
+                    // (on connect, on fullscreen toggles): put it back.
+                    let h = st.hwnd as HWND;
+                    let drift = unsafe {
+                        let vis = IsWindowVisible(h) != 0;
+                        let mut r: RECT = std::mem::zeroed();
+                        GetWindowRect(h, &mut r);
+                        let moved = match st.rect {
+                            Some((x, y, w, hh)) => {
+                                r.left != x || r.top != y || r.right - r.left != w.max(1)
+                                    || r.bottom - r.top != hh.max(1)
+                            }
+                            None => false,
+                        };
+                        // Bento minimized / hidden: Windows hides owned windows
+                        // with it, leave that alone.
+                        let o = st.owner as HWND;
+                        let owner_ok =
+                            st.owner == 0 || (IsWindowVisible(o) != 0 && IsIconic(o) == 0);
+                        owner_ok
+                            && (vis != st.shown
+                                || (st.shown
+                                    && (moved || IsZoomed(h) != 0 || IsIconic(h) != 0)))
+                    };
+                    if drift {
+                        apply(&mut st);
+                    }
+                }
+                if !alive {
+                    st.hwnd = 0;
+                    st.styled = false;
+                    // After 10 s with no title match, take the biggest visible
+                    // window of this process instead.
+                    let h = find(t0.elapsed().as_secs() < 10);
+                    if h != 0 {
+                        st.hwnd = h;
+                        apply(&mut st);
+                        drop(st);
+                        emit("window", json!({ "hwnd": h as i64, "embed": is_embed() }));
+                        log::info!("xm: remote window {:#x}", h);
+                    }
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(150));
+        });
+        if !super::stdin_attached() {
+            return;
+        }
+        std::thread::spawn(|| {
+            let stdin = std::io::stdin();
+            for line in stdin.lock().lines() {
+                let Ok(line) = line else { break };
+                let line = line.trim().trim_start_matches('\u{feff}').trim().to_owned();
+                let mut it = line.split_whitespace();
+                let cmd = it.next().unwrap_or("");
+                let nums: Vec<i64> = it.filter_map(|s| s.parse().ok()).collect();
+                let mut st = ST.lock().unwrap();
+                match cmd {
+                    "" => continue,
+                    "owner" if nums.len() == 1 => st.owner = nums[0] as isize,
+                    "rect" if nums.len() == 4 => {
+                        st.rect = Some((
+                            nums[0] as i32,
+                            nums[1] as i32,
+                            nums[2] as i32,
+                            nums[3] as i32,
+                        ))
+                    }
+                    "show" => st.shown = true,
+                    "hide" => st.shown = false,
+                    "focus" => {
+                        st.shown = true;
+                        apply(&mut st);
+                        if st.hwnd != 0 {
+                            unsafe { SetForegroundWindow(st.hwnd as HWND) };
+                        }
+                        continue;
+                    }
+                    "quit" | "exit" => {
+                        drop(st);
+                        emit("exit", json!({ "reason": "quit" }));
+                        exit_tree(0);
+                    }
+                    _ => {
+                        drop(st);
+                        emit("error", json!({ "error": "unknown_command", "cmd": cmd }));
+                        continue;
+                    }
+                }
+                apply(&mut st);
+            }
+            emit("exit", json!({ "reason": "stdin_closed" }));
+            exit_tree(0);
+        });
     }
 }
 
