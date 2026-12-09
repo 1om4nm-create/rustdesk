@@ -17,7 +17,7 @@
 use hbb_common::{config, log, password_security};
 use serde_json::{json, Value};
 use std::io::{BufRead, Write};
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU32, AtomicU8, Ordering};
 use std::sync::Mutex;
 
 pub const APP_NAME: &str = "XiaomanRD";
@@ -115,6 +115,18 @@ pub fn init() {
         b.insert(k.to_owned(), "Y".to_owned());
     }
     b.insert("display-name".to_owned(), "".to_owned());
+    drop(b);
+
+    // New connections fit the remote screen to the window.
+    config::DEFAULT_DISPLAY_SETTINGS
+        .write()
+        .unwrap()
+        .insert(config::keys::OPTION_VIEW_STYLE.to_owned(), "adaptive".to_owned());
+
+    if is_ctl() {
+        static RESET: std::sync::Once = std::sync::Once::new();
+        RESET.call_once(reset_ctl_peer);
+    }
 }
 
 /// Write one event line to stdout (and `XM_RD_EVENTS` if set).
@@ -321,6 +333,172 @@ pub fn host_main(args: &[String]) {
     emit("error", json!({ "error": "host_start_failed" }));
     emit("exit", json!({ "reason": "host_start_failed" }));
     exit_tree(2);
+}
+
+// ---------------------------------------------------------------------------
+// Input diagnostics: both sides count mouse events and report them every 10 s
+// (only when something changed), so a "clicks do nothing" report can be told
+// apart: never sent (controller), never arrived, or arrived but Windows dropped
+// it (elevated target window, UAC, ...). The host also reports, for each
+// button press, which window is in front / under the cursor and whether that
+// process is elevated while we are not.
+// ---------------------------------------------------------------------------
+
+static IN_MOVE: AtomicU32 = AtomicU32::new(0);
+static IN_DOWN: AtomicU32 = AtomicU32::new(0);
+static IN_UP: AtomicU32 = AtomicU32::new(0);
+static IN_WHEEL: AtomicU32 = AtomicU32::new(0);
+static IN_OTHER: AtomicU32 = AtomicU32::new(0);
+static IN_BLOCKED: AtomicU32 = AtomicU32::new(0);
+static LAST_CLICK_REPORT: AtomicI64 = AtomicI64::new(0);
+static STATS_ONCE: std::sync::Once = std::sync::Once::new();
+
+fn start_stats() {
+    STATS_ONCE.call_once(|| {
+        std::thread::spawn(|| {
+            let mut last = [0u32; 6];
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(10));
+                let now = [
+                    IN_MOVE.load(Ordering::Relaxed),
+                    IN_DOWN.load(Ordering::Relaxed),
+                    IN_UP.load(Ordering::Relaxed),
+                    IN_WHEEL.load(Ordering::Relaxed),
+                    IN_OTHER.load(Ordering::Relaxed),
+                    IN_BLOCKED.load(Ordering::Relaxed),
+                ];
+                if now != last {
+                    last = now;
+                    emit(
+                        "input_stats",
+                        json!({
+                            "move": now[0], "down": now[1], "up": now[2],
+                            "wheel": now[3], "other": now[4], "blocked": now[5],
+                        }),
+                    );
+                }
+            }
+        });
+    });
+}
+
+fn count_mouse(mask: i32) {
+    start_stats();
+    let c = match mask & 0x7 {
+        0 | 5 => &IN_MOVE,
+        1 => &IN_DOWN,
+        2 => &IN_UP,
+        3 | 4 => &IN_WHEEL,
+        _ => &IN_OTHER,
+    };
+    c.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Controller: a mouse event is being sent to the host.
+pub fn note_ctl_mouse(mask: i32) {
+    if is_ctl() {
+        count_mouse(mask);
+    }
+}
+
+#[cfg(windows)]
+fn window_info(hwnd: winapi::shared::windef::HWND) -> Value {
+    use winapi::um::winuser::{GetAncestor, GetWindowThreadProcessId, GA_ROOT};
+    unsafe {
+        if hwnd.is_null() {
+            return Value::Null;
+        }
+        let root = GetAncestor(hwnd, GA_ROOT);
+        let w = if root.is_null() { hwnd } else { root };
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(w, &mut pid);
+        if pid == 0 {
+            return Value::Null;
+        }
+        let exe = crate::platform::windows::get_process_executable_path(pid)
+            .ok()
+            .and_then(|p| p.file_name().map(|s| s.to_string_lossy().to_string()))
+            .unwrap_or_default();
+        let elevated = crate::platform::windows::is_elevated(Some(pid)).ok();
+        json!({ "pid": pid, "exe": exe, "elevated": elevated })
+    }
+}
+
+/// Host: a mouse event arrived from the controller. `allowed` = the
+/// connection may control input (false = it is dropped before injection).
+pub fn on_host_mouse(mask: i32, allowed: bool) {
+    if !is_host() {
+        return;
+    }
+    count_mouse(mask);
+    if !allowed {
+        IN_BLOCKED.fetch_add(1, Ordering::Relaxed);
+    }
+    if mask & 0x7 != 1 {
+        return;
+    }
+    // At most two detailed reports per second.
+    let now = hbb_common::get_time();
+    let prev = LAST_CLICK_REPORT.load(Ordering::Relaxed);
+    if now - prev < 500 {
+        return;
+    }
+    LAST_CLICK_REPORT.store(now, Ordering::Relaxed);
+    let button = match mask >> 3 {
+        1 => "left",
+        2 => "right",
+        4 => "middle",
+        _ => "other",
+    };
+    #[cfg(windows)]
+    {
+        use winapi::shared::windef::POINT;
+        use winapi::um::winuser::{GetCursorPos, GetForegroundWindow, WindowFromPoint};
+        let (fg, under) = unsafe {
+            let fg = window_info(GetForegroundWindow());
+            let mut pt = POINT { x: 0, y: 0 };
+            let under = if GetCursorPos(&mut pt) != 0 {
+                window_info(WindowFromPoint(pt))
+            } else {
+                Value::Null
+            };
+            (fg, under)
+        };
+        let me_elevated = crate::platform::windows::is_elevated(None).ok();
+        let uac = crate::platform::windows::is_process_consent_running().ok();
+        emit(
+            "click",
+            json!({
+                "button": button, "allowed": allowed, "self_elevated": me_elevated,
+                "uac": uac, "foreground": fg, "under_cursor": under,
+            }),
+        );
+    }
+    #[cfg(not(windows))]
+    emit("click", json!({ "button": button, "allowed": allowed }));
+}
+
+/// Controller: before the session starts, make every connection open the
+/// same way: fit to window, full control (a "view only" toggled in an earlier
+/// session is saved per host ID and would otherwise stick forever).
+fn reset_ctl_peer() {
+    let args: Vec<String> = std::env::args().collect();
+    let Some(id) = args
+        .iter()
+        .position(|a| a == "--connect")
+        .and_then(|i| args.get(i + 1).cloned())
+    else {
+        return;
+    };
+    if id.is_empty() || id.starts_with('-') {
+        return;
+    }
+    let mut pc = config::PeerConfig::load(&id);
+    pc.view_style = "adaptive".to_owned();
+    pc.view_only.v = false;
+    pc.show_my_cursor.v = false;
+    pc.store(&id);
+    log::info!("xm: peer {} reset to adaptive / full control", id);
 }
 
 /// Controller: remote session state worth telling Bento about.

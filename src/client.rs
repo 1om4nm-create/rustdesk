@@ -4353,6 +4353,8 @@ pub fn send_mouse(
         mouse_event.y *= factor;
     }
     interface.swap_modifier_mouse(&mut mouse_event);
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    crate::xm::note_ctl_mouse(mouse_event.mask);
     msg_out.set_mouse_event(mouse_event);
     interface.send(Data::Message(msg_out));
 }

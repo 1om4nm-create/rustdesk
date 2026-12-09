@@ -3369,6 +3369,8 @@ impl Connection<'_> {
                         log::debug!("call_main_service_pointer_input fail:{}", e);
                     }
                     #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                    crate::xm::on_host_mouse(me.mask, self.peer_keyboard_enabled());
+                    #[cfg(not(any(target_os = "android", target_os = "ios")))]
                     if self.peer_keyboard_enabled() {
                         if is_left_up(&me) {
                             CLICK_TIME.store(get_time(), Ordering::SeqCst);
